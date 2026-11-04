@@ -36,6 +36,8 @@ import keras_cv_attention_models
 def get_model_id(modality: str) -> Optional[str]:
     if modality == "rgb":
         return "local_ensemble"
+    if modality == "microscopic":
+        return "local_microscopic_ensemble" if available_microscopic_models() else None
     if modality == "capacitive":
         return "local_rf" if load_capacitive_model() is not None else None
     return None
@@ -306,6 +308,83 @@ def predict_rgb_model(model_name: str, img_batch: np.ndarray):
     return preds, t_load1 - t_load0, t_pred1 - t_pred0
 
 
+# ── Microscopic Modality Models ──────────────────────────────────────────────
+MICROSCOPIC_MODELS_DIR = os.path.join(MODELS_DIR, "microscopic")
+
+MICROSCOPIC_ENSEMBLE_MODELS = [
+    'convnextsmall',
+    'densenet201',
+    'efficientnetv2medium',
+    'swintiny',
+    'xception'
+]
+
+MICROSCOPIC_MODEL_FILES = {
+    'convnextsmall': 'ore_classifier_convnextsmall_final.keras',
+    'densenet201': 'ore_classifier_densenet201_microscopic_final.keras',
+    'efficientnetv2medium': 'ore_classifier_efficientnetv2medium_final.keras',
+    'swintiny': 'ore_classifier_swintiny_final.keras',
+    'xception': 'ore_classifier_xception_final.keras',
+}
+
+MICROSCOPIC_MODEL_WEIGHTS = {
+    'convnextsmall': 0.25,
+    'efficientnetv2medium': 0.25,
+    'densenet201': 0.20,
+    'swintiny': 0.15,
+    'xception': 0.15,
+}
+
+MICROSCOPIC_TIME_WEIGHTS = {
+    'convnextsmall': 11.0,
+    'densenet201': 9.0,
+    'efficientnetv2medium': 12.0,
+    'swintiny': 8.0,
+    'xception': 10.0,
+}
+
+def available_microscopic_models() -> List[str]:
+    """Microscopic ensemble models whose .keras weights exist in the microscopic folder."""
+    if not os.path.exists(MICROSCOPIC_MODELS_DIR):
+        return []
+    return [
+        m for m in MICROSCOPIC_ENSEMBLE_MODELS
+        if os.path.exists(os.path.join(MICROSCOPIC_MODELS_DIR, MICROSCOPIC_MODEL_FILES.get(m, f"{m}.keras")))
+    ]
+
+def predict_microscopic_model(model_name: str, img_batch: np.ndarray):
+    """
+    Loads a single microscopic model, predicts once, then unloads it so GPU VRAM is released.
+    """
+    filename = MICROSCOPIC_MODEL_FILES.get(model_name, f"{model_name}.keras")
+    model_path = os.path.join(MICROSCOPIC_MODELS_DIR, filename)
+    if not os.path.exists(model_path):
+        raise FileNotFoundError(f"Microscopic model not found: {model_path}")
+
+    t_load0 = time.perf_counter()
+    if model_name == "swintiny":
+        model = tf_keras.models.load_model(model_path)
+    else:
+        import keras
+        model = keras.models.load_model(model_path)
+    t_load1 = time.perf_counter()
+
+    t_pred0 = time.perf_counter()
+    preds = model.predict(img_batch, verbose=0)[0]
+    t_pred1 = time.perf_counter()
+
+    del model
+    try:
+        import keras
+        keras.backend.clear_session()
+    except Exception:
+        pass
+    tf_keras.backend.clear_session()
+    gc.collect()
+
+    return preds, t_load1 - t_load0, t_pred1 - t_pred0
+
+
 # Load the capacitive model at server start (small, ~2 MB)
 load_capacitive_model()
 
@@ -339,9 +418,19 @@ async def run_modality_inference(modality: str, sensor_payload: Dict[str, Any]) 
     if modality not in ("rgb", "microscopic") or "image_base64" not in sensor_payload:
         raise HTTPException(status_code=400, detail="Only RGB/microscopic image and capacitive sensor inference are supported via this API.")
 
-    ensemble = available_rgb_models()
+    if modality == "microscopic":
+        ensemble = available_microscopic_models()
+        predict_fn = predict_microscopic_model
+        weights_map = MICROSCOPIC_MODEL_WEIGHTS
+        err_folder = "models_weights/microscopic"
+    else:
+        ensemble = available_rgb_models()
+        predict_fn = predict_rgb_model
+        weights_map = MODEL_WEIGHTS
+        err_folder = "models_weights"
+
     if not ensemble:
-        raise HTTPException(status_code=503, detail="No local models found in the models_weights folder!")
+        raise HTTPException(status_code=503, detail=f"No local models found in the {err_folder} folder!")
 
     start_time = time.perf_counter()
 
@@ -364,12 +453,12 @@ async def run_modality_inference(modality: str, sensor_payload: Dict[str, Any]) 
         # Run Prediction (Ensemble — one model resident at a time)
         all_preds = []
         valid_model_names = []
-        print("\n--- Ensemble Predictions ---")
+        print(f"\n--- {modality.upper()} Ensemble Predictions ---")
         for model_name in ensemble:
             t0 = time.perf_counter()
             # Blocking load+predict off the event loop so other modalities can run concurrently
             try:
-                preds, model_load_s, model_time = await asyncio.to_thread(predict_rgb_model, model_name, img_batch)
+                preds, model_load_s, model_time = await asyncio.to_thread(predict_fn, model_name, img_batch)
             except Exception as exc:
                 print(f"Failed to load/run {model_name}: {exc}")
                 continue
@@ -393,7 +482,7 @@ async def run_modality_inference(modality: str, sensor_payload: Dict[str, Any]) 
         weighted_preds = np.zeros_like(all_preds[0])
         total_weight = 0.0
         for i, model_name in enumerate(valid_model_names):
-            weight = MODEL_WEIGHTS.get(model_name, 1.0)
+            weight = weights_map.get(model_name, 1.0)
             weighted_preds += all_preds[i] * weight
             total_weight += weight
             
@@ -489,9 +578,21 @@ async def run_modality_inference_stream(modality: str, sensor_payload: Dict[str,
         yield json.dumps({"error": "Only RGB/microscopic image and capacitive sensor inference are supported via this API."})
         return
 
-    ensemble = available_rgb_models()
+    if modality == "microscopic":
+        ensemble = available_microscopic_models()
+        predict_fn = predict_microscopic_model
+        weights_map = MICROSCOPIC_MODEL_WEIGHTS
+        time_weights_map = MICROSCOPIC_TIME_WEIGHTS
+        err_folder = "models_weights/microscopic"
+    else:
+        ensemble = available_rgb_models()
+        predict_fn = predict_rgb_model
+        weights_map = MODEL_WEIGHTS
+        time_weights_map = MODEL_TIME_WEIGHTS
+        err_folder = "models_weights"
+
     if not ensemble:
-        yield json.dumps({"error": "No local models found in the models_weights folder!"})
+        yield json.dumps({"error": f"No local models found in the {err_folder} folder!"})
         return
 
     start_time = time.perf_counter()
@@ -521,13 +622,13 @@ async def run_modality_inference_stream(modality: str, sensor_payload: Dict[str,
         all_preds = []
         valid_model_names = []
         
-        total_expected_time = sum(MODEL_TIME_WEIGHTS.get(m, 8.0) for m in ensemble)
+        total_expected_time = sum(time_weights_map.get(m, 10.0) for m in ensemble)
         elapsed_expected_time = 0.0
         
-        print("\n--- Ensemble Predictions ---")
+        print(f"\n--- {modality.upper()} Ensemble Stream Predictions ---")
         for i, model_name in enumerate(ensemble):
             remaining_expected_time = total_expected_time - elapsed_expected_time
-            eta_floor = remaining_expected_time - MODEL_TIME_WEIGHTS.get(model_name, 8.0)
+            eta_floor = remaining_expected_time - time_weights_map.get(model_name, 10.0)
             progress = int((elapsed_expected_time / max(total_expected_time, 1.0)) * 100)
             yield json.dumps({
                 "status": "inferring", 
@@ -540,14 +641,14 @@ async def run_modality_inference_stream(modality: str, sensor_payload: Dict[str,
             # Run load+predict in a thread to avoid blocking the event loop completely
             t0 = time.perf_counter()
             try:
-                preds, model_load_s, model_time = await asyncio.to_thread(predict_rgb_model, model_name, img_batch)
+                preds, model_load_s, model_time = await asyncio.to_thread(predict_fn, model_name, img_batch)
             except Exception as exc:
                 print(f"Failed to load/run {model_name}: {exc}")
-                elapsed_expected_time += MODEL_TIME_WEIGHTS.get(model_name, 8.0)
+                elapsed_expected_time += time_weights_map.get(model_name, 10.0)
                 continue
             t1 = time.perf_counter()
             
-            elapsed_expected_time += MODEL_TIME_WEIGHTS.get(model_name, 8.0)
+            elapsed_expected_time += time_weights_map.get(model_name, 10.0)
             
             if np.any(np.isnan(preds)):
                 print(f"Warning: {model_name} returned NaN predictions. Skipping.")
@@ -568,7 +669,7 @@ async def run_modality_inference_stream(modality: str, sensor_payload: Dict[str,
         weighted_preds = np.zeros_like(all_preds[0])
         total_weight = 0.0
         for i, model_name in enumerate(valid_model_names):
-            weight = MODEL_WEIGHTS.get(model_name, 1.0)
+            weight = weights_map.get(model_name, 1.0)
             weighted_preds += all_preds[i] * weight
             total_weight += weight
             

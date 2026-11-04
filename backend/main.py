@@ -89,6 +89,12 @@ def openai_models_stub():
                 "owned_by": "orevision-backend",
             },
             {
+                "id": "orevision-microscopic-ensemble",
+                "object": "model",
+                "created": 0,
+                "owned_by": "orevision-backend",
+            },
+            {
                 "id": "orevision-capacitive-rf",
                 "object": "model",
                 "created": 0,
