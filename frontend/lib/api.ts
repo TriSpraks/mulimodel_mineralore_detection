@@ -14,8 +14,11 @@ export interface ModalityResult {
   recall: number;
   f1: number;
   probabilities: ClassProbability[];
-  trend: number[];
+  ensembleBreakdown: Record<string, number>;
   latencyMs: number;
+  rawImageBase64?: string;
+  /** Raw Pi sensor payload (e.g. 7D features + baseline stats for capacitive). */
+  rawSensorData?: Record<string, unknown>;
 }
 
 export interface CompositeResult {
@@ -118,7 +121,9 @@ function normalizeBackendPayload(
     recall: Number(payload.recall ?? 0),
     f1: Number(payload.f1 ?? payload.f1_score ?? 0),
     probabilities: (payload.probabilities as ClassProbability[]) ?? [],
-    trend: (payload.trend as number[]) ?? [],
+    ensembleBreakdown: (payload.ensemble_breakdown as Record<string, number>) ?? {},
     latencyMs: Number(payload.latency_ms ?? 0),
+    rawImageBase64: (payload.raw_image_base64 as string) || undefined,
+    rawSensorData: (payload.sensor_data as Record<string, unknown>) || undefined,
   };
 }

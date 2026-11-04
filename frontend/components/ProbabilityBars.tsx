@@ -1,6 +1,11 @@
 import type { ClassProbability } from "@/lib/api";
 
 export function ProbabilityBars({ data }: { data: ClassProbability[] }) {
+  const maxProbIndex = data.reduce(
+    (maxIdx, current, i, arr) => (current.probability > arr[maxIdx].probability ? i : maxIdx),
+    0
+  );
+
   return (
     <div className="space-y-3">
       {data.map((d, i) => (
@@ -11,7 +16,7 @@ export function ProbabilityBars({ data }: { data: ClassProbability[] }) {
           </div>
           <div className="h-2 w-full overflow-hidden rounded-full bg-base-800">
             <div
-              className={`h-full rounded-full ${i === 0 ? "bg-brand-gradient" : "bg-base-600"}`}
+              className={`h-full rounded-full ${i === maxProbIndex ? "bg-brand-gradient" : "bg-base-600"}`}
               style={{ width: `${Math.max(2, d.probability * 100)}%` }}
             />
           </div>

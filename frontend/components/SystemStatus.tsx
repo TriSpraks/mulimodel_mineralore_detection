@@ -16,7 +16,7 @@ export function SystemStatus() {
     const checkStatus = async () => {
       try {
         const res = await fetch(`${backendUrl}/api/connection-status`, {
-          signal: AbortSignal.timeout(2000), // timeout quickly if dead
+          signal: AbortSignal.timeout(4000), // must exceed the backend's 2s Pi probe
         });
         if (res.ok) {
           const data = await res.json();

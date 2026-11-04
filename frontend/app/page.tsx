@@ -34,7 +34,7 @@ export default function Home() {
                 Mineral Classification
               </h2>
               <p className="mt-2 max-w-2xl text-[13px] leading-relaxed text-ink-500">
-                Run inference across all five sensing modalities simultaneously
+                Run inference across RGB vision and capacitive sensing simultaneously
                 and generate a consensus-based mineral classification report.
               </p>
 
@@ -60,7 +60,7 @@ export default function Home() {
                 {modalities.length} modalities
               </span>
             </div>
-            <div className="grid grid-cols-2 gap-4 lg:grid-cols-3 xl:grid-cols-5">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               {modalities.map((m) => (
                 <ModalityCard key={m.key} modality={m} />
               ))}

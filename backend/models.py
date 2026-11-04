@@ -1,5 +1,5 @@
-from datetime import datetime
-from typing import Optional, List, Any
+from datetime import datetime, timezone
+from typing import Optional, List, Any, Dict
 from pydantic import BaseModel
 from sqlmodel import SQLModel, Field
 
@@ -20,9 +20,10 @@ class ModalityResult(BaseModel):
     recall: float
     f1: float
     probabilities: List[ClassProbability] = []
-    trend: List[float] = []
+    ensemble_breakdown: Dict[str, float] = {}
     latency_ms: int
-
+    raw_image_base64: Optional[str] = None
+    sensor_data: Optional[Dict[str, Any]] = None
 
 class CompositeResult(BaseModel):
     winner: str
@@ -49,7 +50,7 @@ class SensorReading(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     modality: str = Field(index=True)
     payload: str  # JSON-encoded raw hardware reading
-    received_at: datetime = Field(default_factory=datetime.utcnow)
+    received_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class ClassificationRecord(SQLModel, table=True):
@@ -58,4 +59,4 @@ class ClassificationRecord(SQLModel, table=True):
     predicted_class: str
     confidence: float
     full_result_json: str  # JSON-encoded ModalityResult
-    created_at: datetime = Field(default_factory=datetime.utcnow)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

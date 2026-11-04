@@ -22,3 +22,8 @@ __pycache__/
 
 # Next.js
 .next/
+
+# Model weights
+backend/models_weights/
+*.keras
+*.joblib

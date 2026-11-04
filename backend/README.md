@@ -2,6 +2,25 @@
 
 FastAPI backend service for OreVision multimodal mineral ore classification. Orchestrates hardware/IoT sensor data ingestion, Hugging Face model inference calls, SQLite data persistence, and status aggregation for the Next.js frontend.
 
+## Capacitive modality (local RandomForest)
+
+`capacitive` inference runs fully locally — no Hugging Face endpoint required. A scikit-learn `RandomForestClassifier` (`backend/models_weights/ore_rf_model.joblib`, trained on the 7D feature vector `c_min, c_max, c_avg, c_span, c_std, f_min, f_max` in this exact order) is loaded at startup.
+
+Flow when the Pi is configured (`PI_NGROK_URL` set):
+1. `/api/classify/capacitive` and `/api/classify/stream/capacitive` call the Pi's `GET /capacitance` endpoint (with `duration=0.6`), which returns the 7D feature vector.
+2. The raw Pi response is stored as a `SensorReading` for modality `capacitive`.
+3. The RF model predicts one of `bornite | chalcopyrite | hematite | magnetite | pyrite` and returns the standard `ModalityResult` shape.
+
+Payload accepted from the Pi (or from `POST /api/sensors/capacitive`), optionally nested one level under `data`/`reading`/`result`:
+```json
+{"features": [c_min, c_max, c_avg, c_span, c_std, f_min, f_max]}
+```
+or the named keys `c_min, c_max, c_avg, c_span, c_std, f_min, f_max` directly.
+
+Report test-set metrics from the RF training run (accuracy 0.90, macro-precision 0.9049, macro-recall 0.90, weighted F1 0.9013). Note the model was trained on features computed by the Pi's pipeline — the Pi must emit the features in the same units/normalization as the training data or predictions will be meaningless.
+
+`/api/classify/full` evaluates all modalities concurrently via `asyncio.gather`; both Pi reads (camera capture, capacitance sweep) and all model predictions run in parallel (blocking `predict` calls are offloaded to worker threads). Note that if one modality's Pi trigger fails hard (e.g. `PI_NGROK_URL` set but Pi unreachable), the whole composite request returns 503 — per-modality failures during inference itself degrade gracefully to that modality being skipped.
+
 ---
 
 ## 🚀 Setup & Execution
@@ -20,7 +39,7 @@ venv\Scripts\activate
 
 # Linux / macOS
 python3 -m venv venv
-source venv/bin/activate
+source .venv/bin/activate
 ```
 
 ### 2. Install Dependencies

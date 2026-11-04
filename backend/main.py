@@ -1,12 +1,14 @@
 import os
 import json
+import time
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlmodel import Session, select
 
@@ -19,11 +21,19 @@ from models import (
     ModalityStatus,
     SystemStatusResponse,
 )
-from inference import run_modality_inference, get_endpoint_url
+from inference import (
+    run_modality_inference,
+    run_modality_inference_stream,
+    get_model_id,
+    _predict_capacitive,
+    CAPACITIVE_METRICS,
+)
 
 load_dotenv()
 
 VALID_MODALITIES = {"rgb", "microscopic", "infrared", "acoustic", "capacitive"}
+# Only these modalities take part in /api/classify/full (composite) runs
+FULL_CLASSIFICATION_MODALITIES = ["rgb", "capacitive"]
 
 
 @asynccontextmanager
@@ -57,23 +67,54 @@ app.add_middleware(
 
 
 # ── Health ────────────────────────────────────────────────────────────────────
+@app.get("/health")
+def health_check_root():
+    """Alias for /api/health — some monitors/Render health checks hit /health by default."""
+    return {"status": "ok"}
+
+
+# ── OpenAI-compatible stub ────────────────────────────────────────────────────
+# Some local clients (editor AI extensions / desktop apps) probe GET /v1/models
+# to validate an OpenAI-compatible endpoint. This backend is not one, but the
+# stub keeps the logs clean; it does not serve real inference.
+@app.get("/v1/models")
+def openai_models_stub():
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": "orevision-rgb-ensemble",
+                "object": "model",
+                "created": 0,
+                "owned_by": "orevision-backend",
+            },
+            {
+                "id": "orevision-capacitive-rf",
+                "object": "model",
+                "created": 0,
+                "owned_by": "orevision-backend",
+            },
+        ],
+    }
+
+
 @app.get("/api/health")
 def health_check():
     return {"status": "ok"}
 
-import subprocess
 @app.get("/api/connection-status")
-def connection_status():
-    pi_ip = os.getenv("PI_IP_ADDRESS")
+async def connection_status():
+    pi_url = os.getenv("PI_NGROK_URL")
     pi_connected = False
-    if pi_ip:
+    if pi_url:
+        import httpx
         try:
-            res = subprocess.run(
-                ["ping", "-c", "1", "-W", "1", pi_ip],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            pi_connected = (res.returncode == 0)
+            async with httpx.AsyncClient() as client:
+                # Keep the Pi probe short: the frontend aborts its status check after a few seconds,
+                # so a slow/unreachable Pi must not hold up the whole response.
+                resp = await client.get(f"{pi_url.rstrip('/')}/status", timeout=2.0)
+                if resp.status_code == 200 and resp.json().get("status") == "online":
+                    pi_connected = True
         except Exception:
             pass
     return {"backend": True, "pi": pi_connected}
@@ -87,8 +128,8 @@ def get_system_status(session: Session = Depends(get_session)):
     online_count = 0
 
     for mod in sorted(list(VALID_MODALITIES)):
-        endpoint_url = get_endpoint_url(mod)
-        is_configured = bool(endpoint_url)
+        model_id = get_model_id(mod)
+        is_configured = bool(model_id)
 
         # Get latest sensor reading timestamp
         statement = (
@@ -143,7 +184,7 @@ def push_sensor_reading(
     - microscopic: {"image_base64": "...", "magnification": "500x"}
     - infrared: {"spectrum_wavelengths": [...], "reflectance_values": [...]}
     - acoustic: {"waveform_samples": [...], "sampling_rate_hz": 44100}
-    - capacitive: {"dielectric_constant": 4.5, "permittivity": [...]}
+    - capacitive: {"features": [c_min, c_max, c_avg, c_span, c_std, f_min, f_max]}  # 7D vector, as returned by Pi GET /capacitance (feature order matches training)
     """
     modality_lower = modality.lower()
     if modality_lower not in VALID_MODALITIES:
@@ -155,7 +196,7 @@ def push_sensor_reading(
     reading = SensorReading(
         modality=modality_lower,
         payload=json.dumps(payload),
-        received_at=datetime.utcnow(),
+        received_at=datetime.now(timezone.utc),
     )
     session.add(reading)
     session.commit()
@@ -170,38 +211,139 @@ def push_sensor_reading(
 
 
 # ── Inference / Classification ────────────────────────────────────────────────
+async def trigger_pi_for_modality(modality: str, session: Session) -> SensorReading:
+    """
+    Tell the edge device (Raspberry Pi) to take a fresh reading right now.
+    NEVER uses cached data. Raises HTTPException if the device fails or is unreachable.
+    """
+    pi_url = os.getenv("PI_NGROK_URL")
+    if not pi_url or not pi_url.strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Raspberry Pi URL (PI_NGROK_URL) is not configured in backend environment."
+        )
+
+    import httpx
+
+    if modality == "rgb":
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f"{pi_url.rstrip('/')}/execute",
+                    json={"command": "capture_image"},
+                    timeout=25.0
+                )
+                try:
+                    pi_data = resp.json()
+                except Exception:
+                    pi_data = {"detail": resp.text[:500]}
+
+                if resp.status_code != 200:
+                    detail = pi_data.get("detail", "unknown error") if isinstance(pi_data, dict) else str(pi_data)
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Pi camera returned HTTP {resp.status_code}: {detail}"
+                    )
+
+                if pi_data.get("status") != "success" or not pi_data.get("image_base64"):
+                    msg = pi_data.get("message") or pi_data.get("detail") or "Camera failed to return image"
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Pi camera capture failed: {msg}"
+                    )
+
+                payload = {
+                    "image_base64": pi_data["image_base64"],
+                    "resolution": pi_data.get("resolution"),
+                    "camera_id": pi_data.get("camera_id")
+                }
+                reading = SensorReading(
+                    modality="rgb",
+                    payload=json.dumps(payload),
+                    received_at=datetime.now(timezone.utc),
+                )
+                session.add(reading)
+                session.commit()
+                session.refresh(reading)
+                return reading
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not reach Pi camera at {pi_url}: {e}"
+            )
+
+    elif modality == "capacitive":
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(
+                    f"{pi_url.rstrip('/')}/capacitance",
+                    params={"duration": 0.6},
+                    timeout=30.0
+                )
+                try:
+                    pi_data = resp.json()
+                except Exception:
+                    pi_data = {"detail": resp.text[:500]}
+
+                if resp.status_code != 200:
+                    detail = pi_data.get("detail", "unknown error") if isinstance(pi_data, dict) else str(pi_data)
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Pi /capacitance returned {resp.status_code}: {detail}"
+                    )
+
+                if pi_data.get("status") == "error":
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Pi capacitance read failed: {pi_data.get('message') or pi_data.get('detail', 'unknown error')}"
+                    )
+
+                reading = SensorReading(
+                    modality="capacitive",
+                    payload=json.dumps(pi_data),
+                    received_at=datetime.now(timezone.utc),
+                )
+                session.add(reading)
+                session.commit()
+                session.refresh(reading)
+                return reading
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not reach Pi capacitance sensor at {pi_url}: {e}"
+            )
+
+    raise HTTPException(status_code=400, detail=f"Modality '{modality}' does not have edge device triggers.")
+
 @app.get("/api/classify/full", response_model=CompositeResult)
 async def run_full_classification(session: Session = Depends(get_session)):
     """
-    Runs inference for all 5 modalities concurrently using httpx + asyncio.gather,
-    picks the winner based on highest confidence, and returns CompositeResult.
+    Runs live fresh inference for RGB and capacitive modalities.
+    NEVER uses cached data: requires fresh readings from the Edge Pi for both modalities.
     """
-    modalities_list = sorted(list(VALID_MODALITIES))
+    async def fetch_one(mod: str) -> ModalityResult:
+        new_reading = await trigger_pi_for_modality(mod, session)
+        payload = json.loads(new_reading.payload)
+        return await run_modality_inference(mod, payload)
 
-    async def fetch_one(mod: str) -> Optional[ModalityResult]:
-        statement = (
-            select(SensorReading)
-            .where(SensorReading.modality == mod)
-            .order_by(SensorReading.received_at.desc())
-            .limit(1)
+    try:
+        results_raw = await asyncio.gather(*[fetch_one(m) for m in FULL_CLASSIFICATION_MODALITIES])
+        results: List[ModalityResult] = [r for r in results_raw if r is not None]
+    except Exception as e:
+        detail = getattr(e, "detail", str(e))
+        raise HTTPException(
+            status_code=502,
+            detail=f"Full classification failed to acquire fresh readings from Edge Pi: {detail}"
         )
-        latest_reading = session.exec(statement).first()
-        if not latest_reading:
-            return None
-
-        try:
-            payload = json.loads(latest_reading.payload)
-            return await run_modality_inference(mod, payload)
-        except Exception:
-            return None
-
-    results_raw = await asyncio.gather(*[fetch_one(m) for m in modalities_list])
-    results: List[ModalityResult] = [r for r in results_raw if r is not None]
 
     if not results:
         raise HTTPException(
-            status_code=404,
-            detail="No sensor data or active endpoints available for any modality. Push sensor data to /api/sensors/{modality} first."
+            status_code=503,
+            detail="No sensor data could be acquired from the Edge Device. Check Raspberry Pi connection."
         )
 
     # Winner is the modality with highest confidence score
@@ -221,6 +363,195 @@ async def run_full_classification(session: Session = Depends(get_session)):
     return CompositeResult(winner=winner_result.modality, results=results)
 
 
+@app.get("/api/classify/stream/{modality}")
+async def classify_single_modality_stream(
+    modality: str,
+    skip_trigger: bool = Query(default=False),
+    reading_id: Optional[int] = Query(default=None),
+    session: Session = Depends(get_session),
+):
+    modality_lower = modality.lower()
+    if modality_lower not in VALID_MODALITIES and modality_lower not in ("classification", "full"):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Invalid modality '{modality}'. Must be one of: {', '.join(sorted(list(VALID_MODALITIES)))}, classification"
+        )
+
+    # Composite / Full Classification Streaming - STRICT FRESH DATA ONLY
+    if modality_lower in ("classification", "full"):
+        async def full_sse_generator():
+            yield f"data: {json.dumps({'status': 'capturing'})}\n\n"
+            
+            # 1. Fresh capture RGB
+            try:
+                rgb_reading = await trigger_pi_for_modality("rgb", session)
+            except HTTPException as e:
+                yield f"data: {json.dumps({'error': f'Pi RGB camera capture failed: {e.detail}'})}\n\n"
+                return
+            except Exception as e:
+                yield f"data: {json.dumps({'error': f'Pi RGB camera error: {str(e)}'})}\n\n"
+                return
+
+            # 2. Fresh capture Capacitive
+            try:
+                cap_reading = await trigger_pi_for_modality("capacitive", session)
+            except HTTPException as e:
+                yield f"data: {json.dumps({'error': f'Pi Capacitance sweep failed: {e.detail}'})}\n\n"
+                return
+            except Exception as e:
+                yield f"data: {json.dumps({'error': f'Pi Capacitance error: {str(e)}'})}\n\n"
+                return
+
+            rgb_payload = json.loads(rgb_reading.payload)
+            cap_payload = json.loads(cap_reading.payload)
+
+            # Stream captured live RGB image immediately
+            if rgb_payload and "image_base64" in rgb_payload:
+                yield f"data: {json.dumps({'status': 'image_ready', 'image_base64': rgb_payload['image_base64']})}\n\n"
+                await asyncio.sleep(0.2)
+
+            results = []
+
+            # 1. Capacitive analysis
+            if cap_payload:
+                yield f"data: {json.dumps({'status': 'inferring', 'model': 'Capacitive Sensor (Random Forest)', 'progress': 10, 'eta_seconds': 5.0})}\n\n"
+                try:
+                    start_cap = time.perf_counter()
+                    cap_pred = await asyncio.to_thread(_predict_capacitive, cap_payload)
+                    cap_latency = int((time.perf_counter() - start_cap) * 1000)
+                    cap_result = {
+                        "modality": "capacitive",
+                        "predicted_class": cap_pred["predicted_class"],
+                        "confidence": cap_pred["confidence"],
+                        "accuracy": CAPACITIVE_METRICS["accuracy"],
+                        "precision": CAPACITIVE_METRICS["precision"],
+                        "recall": CAPACITIVE_METRICS["recall"],
+                        "f1": CAPACITIVE_METRICS["f1"],
+                        "probabilities": cap_pred["probabilities"],
+                        "ensemble_breakdown": cap_pred["ensemble_breakdown"],
+                        "latency_ms": cap_latency,
+                        "sensor_data": cap_payload,
+                    }
+                    results.append(cap_result)
+                except Exception as exc:
+                    yield f"data: {json.dumps({'error': f'Capacitive inference failed: {str(exc)}'})}\n\n"
+                    return
+
+            # 2. RGB stream
+            if rgb_payload and "image_base64" in rgb_payload:
+                try:
+                    async for chunk in run_modality_inference_stream("rgb", rgb_payload):
+                        chunk_data = json.loads(chunk)
+                        if chunk_data.get("status") == "done":
+                            results.append(chunk_data["result"])
+                        elif chunk_data.get("error"):
+                            yield f"data: {chunk}\n\n"
+                            return
+                        elif chunk_data.get("status") == "inferring":
+                            orig_prog = chunk_data.get("progress", 0)
+                            scaled_prog = 12 + int(orig_prog * 0.86)
+                            chunk_data["progress"] = min(scaled_prog, 98)
+                            yield f"data: {json.dumps(chunk_data)}\n\n"
+                        else:
+                            yield f"data: {chunk}\n\n"
+                except Exception as exc:
+                    yield f"data: {json.dumps({'error': f'RGB inference failed: {str(exc)}'})}\n\n"
+                    return
+
+            if not results:
+                yield f"data: {json.dumps({'error': 'Full classification completed with no valid modality results.'})}\n\n"
+                return
+
+            winner_result = max(results, key=lambda r: r["confidence"])
+
+            # Save records
+            for res in results:
+                record = ClassificationRecord(
+                    modality=res["modality"],
+                    predicted_class=res["predicted_class"],
+                    confidence=res["confidence"],
+                    full_result_json=json.dumps(res),
+                )
+                session.add(record)
+            session.commit()
+
+            yield f"data: {json.dumps({'status': 'inferring', 'model': 'Consensus Decision', 'progress': 100})}\n\n"
+            await asyncio.sleep(0.3)
+
+            composite_payload = {
+                "status": "done",
+                "is_composite": True,
+                "result": {
+                    "winner": winner_result["modality"],
+                    "results": results
+                }
+            }
+            yield f"data: {json.dumps(composite_payload)}\n\n"
+
+        return StreamingResponse(full_sse_generator(), media_type="text/event-stream")
+
+    # Single Modality Streaming - STRICT FRESH DATA ONLY
+    async def sse_generator():
+        yield f"data: {json.dumps({'status': 'capturing'})}\n\n"
+        
+        target_reading: Optional[SensorReading] = None
+
+        if skip_trigger:
+            # Upload mode: fetch specifically uploaded reading
+            if reading_id is not None:
+                target_reading = session.get(SensorReading, reading_id)
+                if not target_reading:
+                    yield f"data: {json.dumps({'error': f'Uploaded reading #{reading_id} not found.'})}\n\n"
+                    return
+            else:
+                stmt = select(SensorReading).where(SensorReading.modality == modality_lower).order_by(SensorReading.received_at.desc()).limit(1)
+                latest = session.exec(stmt).first()
+                # Strict freshness: must have been uploaded within the last 30 seconds
+                if not latest or (datetime.now(timezone.utc) - latest.received_at.replace(tzinfo=timezone.utc)).total_seconds() > 30:
+                    yield f"data: {json.dumps({'error': 'No fresh uploaded image found. Please upload a new image.'})}\n\n"
+                    return
+                target_reading = latest
+        else:
+            # Pi mode: MUST trigger fresh data right now from the Pi
+            try:
+                target_reading = await trigger_pi_for_modality(modality_lower, session)
+            except HTTPException as e:
+                yield f"data: {json.dumps({'error': e.detail})}\n\n"
+                return
+            except Exception as e:
+                yield f"data: {json.dumps({'error': f'Edge device error: {str(e)}'})}\n\n"
+                return
+
+        if not target_reading:
+            yield f"data: {json.dumps({'error': f'No fresh sensor reading obtained for {modality_lower}.'})}\n\n"
+            return
+
+        payload = json.loads(target_reading.payload)
+        
+        # 2. Yield inference progress
+        try:
+            async for chunk in run_modality_inference_stream(modality_lower, payload):
+                yield f"data: {chunk}\n\n"
+                
+                # If chunk contains "done" status, parse it to save to DB
+                data = json.loads(chunk)
+                if data.get("status") == "done":
+                    res = data["result"]
+                    record = ClassificationRecord(
+                        modality=res["modality"],
+                        predicted_class=res["predicted_class"],
+                        confidence=res["confidence"],
+                        full_result_json=json.dumps(res),
+                    )
+                    session.add(record)
+                    session.commit()
+        except asyncio.CancelledError:
+            print("Client disconnected, aborting inference stream.")
+            return
+
+    return StreamingResponse(sse_generator(), media_type="text/event-stream")
+
+
 @app.get("/api/classify/{modality}", response_model=ModalityResult)
 async def classify_single_modality(
     modality: str,
@@ -232,6 +563,9 @@ async def classify_single_modality(
             status_code=404,
             detail=f"Invalid modality '{modality}'. Must be one of: {', '.join(sorted(list(VALID_MODALITIES)))}"
         )
+
+    # Trigger the Pi to take a fresh reading (RGB photo / capacitance sweep), if applicable
+    await trigger_pi_for_modality(modality_lower, session)
 
     statement = (
         select(SensorReading)
