@@ -24,10 +24,12 @@ class ModalityResult(BaseModel):
     latency_ms: int
     raw_image_base64: Optional[str] = None
     sensor_data: Optional[Dict[str, Any]] = None
+    fuzzy_analysis: Optional[Dict[str, Any]] = None
 
 class CompositeResult(BaseModel):
     winner: str
     results: List[ModalityResult]
+    fuzzy_consensus: Optional[Dict[str, Any]] = None
 
 
 class ModalityStatus(BaseModel):

@@ -11,11 +11,14 @@ from typing import Dict, Any, Optional, List
 from dotenv import load_dotenv
 from fastapi import HTTPException
 from models import ModalityResult, ClassProbability
+from fuzzy_engine import fuzzy_engine
 
 load_dotenv()
 
 # Critical for Keras 2 compatibility with ConvNeXt
 os.environ["TF_USE_LEGACY_KERAS"] = "1"
+# Disable costly GPU deallocation/reallocation stalls
+os.environ["TF_ENABLE_GPU_GARBAGE_COLLECTION"] = "false"
 import tf_keras
 import tensorflow as tf
 import logging
@@ -199,6 +202,11 @@ def _predict_capacitive(sensor_payload: Dict[str, Any]) -> Dict[str, Any]:
 
     feature_values = dict(zip(CAPACITIVE_FEATURES, features))
 
+    fuzzy_res = fuzzy_engine.evaluate_capacitive(
+        [{"label": c, "probability": float(p)} for c, p in zip(classes, proba)],
+        sensor_data=feature_values
+    )
+
     return {
         "predicted_class": predicted_class,
         "confidence": confidence,
@@ -209,6 +217,7 @@ def _predict_capacitive(sensor_payload: Dict[str, Any]) -> Dict[str, Any]:
         "feature_values": feature_values,
         "feature_importances": importances,
         "latency_ms": latency_ms,
+        "fuzzy_analysis": fuzzy_res,
     }
 
 def patch_keras_file(filepath):
@@ -249,6 +258,56 @@ def patch_keras_file(filepath):
                     content = json.dumps(config).encode('utf-8')
                 zout.writestr(item, content)
     return fixed_path
+
+SHM_MODELS_DIR = "/dev/shm/orevision_models"
+
+def get_optimized_model_path(filepath: str, is_microscopic: bool = False) -> str:
+    """
+    Returns the RAM-disk (/dev/shm) path if available, eliminating slow SSD disk reads.
+    Falls back gracefully to the original file path if /dev/shm is unavailable.
+    """
+    if not is_microscopic:
+        target_file = patch_keras_file(filepath)
+    else:
+        target_file = filepath
+
+    if not os.path.exists("/dev/shm") or not os.path.isdir("/dev/shm"):
+        return target_file
+        
+    try:
+        os.makedirs(SHM_MODELS_DIR, exist_ok=True)
+        fname = os.path.basename(target_file)
+        shm_target = os.path.join(SHM_MODELS_DIR, fname)
+        if os.path.exists(shm_target) and os.path.getsize(shm_target) == os.path.getsize(target_file):
+            return shm_target
+        import shutil
+        shutil.copyfile(target_file, shm_target)
+        return shm_target
+    except Exception:
+        return target_file
+
+def warmup_ram_disk():
+    """
+    Pre-copies model weights (both RGB and Microscopic) into /dev/shm (Linux RAM-disk).
+    This ensures that when predictions start, models load at DDR memory speeds (30+ GB/s).
+    """
+    if not os.path.exists("/dev/shm") or not os.path.isdir("/dev/shm"):
+        return
+    try:
+        os.makedirs(SHM_MODELS_DIR, exist_ok=True)
+        for root, _, files in os.walk(MODELS_DIR):
+            for f in files:
+                if f.endswith(".keras"):
+                    src = os.path.join(root, f)
+                    if "microscopic" not in root and "fixed_" not in f:
+                        src = patch_keras_file(src)
+                    dest = os.path.join(SHM_MODELS_DIR, os.path.basename(src))
+                    if not os.path.exists(dest) or os.path.getsize(dest) != os.path.getsize(src):
+                        import shutil
+                        shutil.copyfile(src, dest)
+                        print(f"Pre-warmed in RAM-disk: {os.path.basename(src)}")
+    except Exception as exc:
+        print(f"RAM-disk warmup warning: {exc}")
 
 ENSEMBLE_MODELS = ['maxvit', 'coatnet', 'eva02', 'swintiny', 'convnextv2', 'convnextbase', 'mobilenet']
 
@@ -291,10 +350,10 @@ def predict_rgb_model(model_name: str, img_batch: np.ndarray):
     Returns (preds, load_seconds, predict_seconds). Raises on failure.
     """
     model_path = os.path.join(MODELS_DIR, f"{model_name}.keras")
-    fixed_path = patch_keras_file(model_path)
+    target_path = get_optimized_model_path(model_path, is_microscopic=False)
 
     t_load0 = time.perf_counter()
-    model = tf_keras.models.load_model(fixed_path, custom_objects={"LayerScale": LayerScale})
+    model = tf_keras.models.load_model(target_path, custom_objects={"LayerScale": LayerScale})
     t_load1 = time.perf_counter()
 
     t_pred0 = time.perf_counter()
@@ -361,12 +420,14 @@ def predict_microscopic_model(model_name: str, img_batch: np.ndarray):
     if not os.path.exists(model_path):
         raise FileNotFoundError(f"Microscopic model not found: {model_path}")
 
+    target_path = get_optimized_model_path(model_path, is_microscopic=True)
+
     t_load0 = time.perf_counter()
     if model_name == "swintiny":
-        model = tf_keras.models.load_model(model_path)
+        model = tf_keras.models.load_model(target_path)
     else:
         import keras
-        model = keras.models.load_model(model_path)
+        model = keras.models.load_model(target_path)
     t_load1 = time.perf_counter()
 
     t_pred0 = time.perf_counter()
@@ -413,6 +474,7 @@ async def run_modality_inference(modality: str, sensor_payload: Dict[str, Any]) 
             ensemble_breakdown=pred["ensemble_breakdown"],
             latency_ms=latency_ms,
             sensor_data=sensor_payload,
+            fuzzy_analysis=pred.get("fuzzy_analysis"),
         )
 
     if modality not in ("rgb", "microscopic") or "image_base64" not in sensor_payload:
@@ -510,7 +572,11 @@ async def run_modality_inference(modality: str, sensor_payload: Dict[str, Any]) 
 
     latency_ms = int((time.perf_counter() - start_time) * 1000)
 
-    # Dummy metrics that you can update dynamically later
+    if modality == "microscopic":
+        fuzzy_analysis = fuzzy_engine.evaluate_microscopic(probabilities)
+    else:
+        fuzzy_analysis = fuzzy_engine.evaluate_rgb(probabilities)
+
     return ModalityResult(
         modality=modality,
         predicted_class=CLASSES[pred_idx],
@@ -522,7 +588,8 @@ async def run_modality_inference(modality: str, sensor_payload: Dict[str, Any]) 
         probabilities=probabilities,
         ensemble_breakdown=ensemble_breakdown,
         latency_ms=latency_ms,
-        raw_image_base64=image_base64
+        raw_image_base64=image_base64,
+        fuzzy_analysis=fuzzy_analysis,
     )
 async def run_modality_inference_stream(modality: str, sensor_payload: Dict[str, Any]):
     """
@@ -567,6 +634,7 @@ async def run_modality_inference_stream(modality: str, sensor_payload: Dict[str,
                 "ensemble_breakdown": pred["ensemble_breakdown"],
                 "latency_ms": latency_ms,
                 "sensor_data": sensor_payload,
+                "fuzzy_analysis": pred.get("fuzzy_analysis"),
             }
         }
         yield json.dumps({"status": "inferring", "model": "Finishing up...", "progress": 100})
@@ -659,7 +727,7 @@ async def run_modality_inference_stream(modality: str, sensor_payload: Dict[str,
             
             single_pred_idx = int(np.argmax(preds))
             single_conf = float(preds[single_pred_idx])
-            print(f"Model: {model_name:<20} | Prediction: {CLASSES[single_pred_idx]:<15} | Confidence: {single_conf:.4f} | Time: {model_time:.2f}s")
+            print(f"Model: {model_name:<20} | Prediction: {CLASSES[single_pred_idx]:<15} | Confidence: {single_conf:.4f} | Load: {model_load_s:.2f}s | Predict: {model_time:.2f}s | Total: {model_load_s + model_time:.2f}s")
 
         if not all_preds:
             yield json.dumps({"error": "No valid predictions from the ensemble."})
@@ -697,6 +765,11 @@ async def run_modality_inference_stream(modality: str, sensor_payload: Dict[str,
 
     latency_ms = int((time.perf_counter() - start_time) * 1000)
 
+    if modality == "microscopic":
+        fuzzy_analysis = fuzzy_engine.evaluate_microscopic(probabilities)
+    else:
+        fuzzy_analysis = fuzzy_engine.evaluate_rgb(probabilities)
+
     result = {
         "status": "done",
         "result": {
@@ -710,7 +783,8 @@ async def run_modality_inference_stream(modality: str, sensor_payload: Dict[str,
             "probabilities": probabilities,
             "ensemble_breakdown": ensemble_breakdown,
             "latency_ms": latency_ms,
-            "raw_image_base64": image_base64
+            "raw_image_base64": image_base64,
+            "fuzzy_analysis": fuzzy_analysis,
         }
     }
     yield json.dumps({"status": "inferring", "model": "Finishing up...", "progress": 100})

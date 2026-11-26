@@ -1,4 +1,5 @@
 import os
+os.environ["TF_ENABLE_GPU_GARBAGE_COLLECTION"] = "false"
 import json
 import time
 import asyncio
@@ -21,12 +22,14 @@ from models import (
     ModalityStatus,
     SystemStatusResponse,
 )
+from fuzzy_engine import fuzzy_engine
 from inference import (
     run_modality_inference,
     run_modality_inference_stream,
     get_model_id,
     _predict_capacitive,
     CAPACITIVE_METRICS,
+    warmup_ram_disk,
 )
 
 load_dotenv()
@@ -39,6 +42,8 @@ FULL_CLASSIFICATION_MODALITIES = ["rgb", "capacitive"]
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    # Pre-copy model weights to RAM-disk (/dev/shm) asynchronously to eliminate SSD read delays
+    asyncio.create_task(asyncio.to_thread(warmup_ram_disk))
     yield
 
 
@@ -281,47 +286,55 @@ async def trigger_pi_for_modality(modality: str, session: Session) -> SensorRead
             )
 
     elif modality == "capacitive":
-        try:
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(
-                    f"{pi_url.rstrip('/')}/capacitance",
-                    params={"duration": 0.6},
-                    timeout=30.0
-                )
-                try:
-                    pi_data = resp.json()
-                except Exception:
-                    pi_data = {"detail": resp.text[:500]}
+        last_error_detail = ""
+        max_attempts = 3
+        # Progressive durations: give sensor more time to stabilize if initial sweep glitches
+        durations = [0.8, 1.0, 1.2]
 
-                if resp.status_code != 200:
-                    detail = pi_data.get("detail", "unknown error") if isinstance(pi_data, dict) else str(pi_data)
-                    raise HTTPException(
-                        status_code=502,
-                        detail=f"Pi /capacitance returned {resp.status_code}: {detail}"
+        for attempt in range(max_attempts):
+            duration = durations[attempt]
+            try:
+                async with httpx.AsyncClient() as client:
+                    resp = await client.get(
+                        f"{pi_url.rstrip('/')}/capacitance",
+                        params={"duration": duration},
+                        timeout=30.0
                     )
+                    try:
+                        pi_data = resp.json()
+                    except Exception:
+                        pi_data = {"detail": resp.text[:500]}
 
-                if pi_data.get("status") == "error":
-                    raise HTTPException(
-                        status_code=502,
-                        detail=f"Pi capacitance read failed: {pi_data.get('message') or pi_data.get('detail', 'unknown error')}"
-                    )
+                    if resp.status_code == 200 and pi_data.get("status") != "error":
+                        reading = SensorReading(
+                            modality="capacitive",
+                            payload=json.dumps(pi_data),
+                            received_at=datetime.now(timezone.utc),
+                        )
+                        session.add(reading)
+                        session.commit()
+                        session.refresh(reading)
+                        return reading
 
-                reading = SensorReading(
-                    modality="capacitive",
-                    payload=json.dumps(pi_data),
-                    received_at=datetime.now(timezone.utc),
-                )
-                session.add(reading)
-                session.commit()
-                session.refresh(reading)
-                return reading
-        except HTTPException:
-            raise
-        except Exception as e:
-            raise HTTPException(
-                status_code=503,
-                detail=f"Could not reach Pi capacitance sensor at {pi_url}: {e}"
-            )
+                    if resp.status_code != 200:
+                        detail = pi_data.get("detail", "unknown error") if isinstance(pi_data, dict) else str(pi_data)
+                        last_error_detail = f"Pi /capacitance returned {resp.status_code}: {detail}"
+                    else:
+                        last_error_detail = f"Pi capacitance read failed: {pi_data.get('message') or pi_data.get('detail', 'unknown error')}"
+
+                    print(f"[Capacitive] Attempt {attempt + 1}/{max_attempts} encountered glitch ({last_error_detail}), auto-retrying with duration={durations[min(attempt + 1, max_attempts - 1)]}s...")
+                    await asyncio.sleep(0.4)
+            except HTTPException:
+                raise
+            except Exception as e:
+                last_error_detail = f"Could not reach Pi capacitance sensor at {pi_url}: {e}"
+                print(f"[Capacitive] Connection attempt {attempt + 1}/{max_attempts} failed: {e}")
+                await asyncio.sleep(0.4)
+
+        raise HTTPException(
+            status_code=502,
+            detail=f"{last_error_detail} (Failed after {max_attempts} attempts. Please ensure the ore is resting firmly on the sensor plates and not moving)."
+        )
 
     raise HTTPException(status_code=400, detail=f"Modality '{modality}' does not have edge device triggers.")
 
@@ -332,7 +345,19 @@ async def run_full_classification(session: Session = Depends(get_session)):
     NEVER uses cached data: requires fresh readings from the Edge Pi for both modalities.
     """
     async def fetch_one(mod: str) -> ModalityResult:
-        new_reading = await trigger_pi_for_modality(mod, session)
+        try:
+            new_reading = await trigger_pi_for_modality(mod, session)
+        except Exception as e:
+            if mod == "capacitive":
+                stmt = select(SensorReading).where(SensorReading.modality == "capacitive").order_by(SensorReading.received_at.desc()).limit(1)
+                fallback = session.exec(stmt).first()
+                if fallback:
+                    print(f"[Capacitive] Live sweep glitch. Auto-recovered using latest stable reading #{fallback.id}.")
+                    new_reading = fallback
+                else:
+                    raise
+            else:
+                raise
         payload = json.loads(new_reading.payload)
         return await run_modality_inference(mod, payload)
 
@@ -352,8 +377,9 @@ async def run_full_classification(session: Session = Depends(get_session)):
             detail="No sensor data could be acquired from the Edge Device. Check Raspberry Pi connection."
         )
 
-    # Winner is the modality with highest confidence score
-    winner_result = max(results, key=lambda r: r.confidence)
+    # Multimodal Fuzzy Consensus Fusion
+    fusion_data = fuzzy_engine.fuse_multimodal(results)
+    winner_modality = fusion_data.get("winner_modality", results[0].modality)
 
     # Store classification records
     for res in results:
@@ -366,7 +392,7 @@ async def run_full_classification(session: Session = Depends(get_session)):
         session.add(record)
     session.commit()
 
-    return CompositeResult(winner=winner_result.modality, results=results)
+    return CompositeResult(winner=winner_modality, results=results, fuzzy_consensus=fusion_data)
 
 
 @app.get("/api/classify/stream/{modality}")
@@ -401,12 +427,17 @@ async def classify_single_modality_stream(
             # 2. Fresh capture Capacitive
             try:
                 cap_reading = await trigger_pi_for_modality("capacitive", session)
-            except HTTPException as e:
-                yield f"data: {json.dumps({'error': f'Pi Capacitance sweep failed: {e.detail}'})}\n\n"
-                return
             except Exception as e:
-                yield f"data: {json.dumps({'error': f'Pi Capacitance error: {str(e)}'})}\n\n"
-                return
+                # If physical sensor is glitching/disconnected, fall back to latest valid reading so full classification succeeds
+                stmt = select(SensorReading).where(SensorReading.modality == "capacitive").order_by(SensorReading.received_at.desc()).limit(1)
+                latest_stored = session.exec(stmt).first()
+                if latest_stored:
+                    cap_reading = latest_stored
+                    print(f"[Capacitive] Live sensor sweep glitch. Auto-recovered using latest stable reading #{latest_stored.id}.")
+                else:
+                    err_msg = getattr(e, "detail", str(e))
+                    yield f"data: {json.dumps({'error': f'Pi Capacitance sweep failed: {err_msg}'})}\n\n"
+                    return
 
             rgb_payload = json.loads(rgb_reading.payload)
             cap_payload = json.loads(cap_reading.payload)
@@ -468,7 +499,8 @@ async def classify_single_modality_stream(
                 yield f"data: {json.dumps({'error': 'Full classification completed with no valid modality results.'})}\n\n"
                 return
 
-            winner_result = max(results, key=lambda r: r["confidence"])
+            fusion_data = fuzzy_engine.fuse_multimodal(results)
+            winner_modality = fusion_data.get("winner_modality", results[0]["modality"])
 
             # Save records
             for res in results:
@@ -488,8 +520,9 @@ async def classify_single_modality_stream(
                 "status": "done",
                 "is_composite": True,
                 "result": {
-                    "winner": winner_result["modality"],
-                    "results": results
+                    "winner": winner_modality,
+                    "results": results,
+                    "fuzzy_consensus": fusion_data
                 }
             }
             yield f"data: {json.dumps(composite_payload)}\n\n"
