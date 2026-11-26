@@ -105,6 +105,24 @@ class MultimodalFuzzyDecisionEngine:
         """
         Evaluate probability distribution across classes with fuzzy logic rules.
         """
+        if not probs_dict:
+            return {
+                "fuzzy_reliability_score": 0.0,
+                "fuzzy_tier": "Inconclusive",
+                "fuzzy_tier_code": "inconclusive",
+                "status_color": "#ef4444",
+                "fuzzy_action_recommendation": "No class probabilities provided.",
+                "top_class": "unknown",
+                "top_confidence": 0.0,
+                "runner_up_class": "unknown",
+                "runner_up_confidence": 0.0,
+                "margin_gap": 0.0,
+                "entropy_bits": 0.0,
+                "fuzzy_memberships": {"confidence": {}, "margin": {}, "entropy": {}},
+                "domain_notes": [],
+                "modality_specific_feedback": "",
+            }
+
         sorted_probs = sorted(probs_dict.items(), key=lambda x: x[1], reverse=True)
         top1_cls, top1_prob = sorted_probs[0]
         top2_cls = sorted_probs[1][0] if len(sorted_probs) > 1 else top1_cls
@@ -127,7 +145,9 @@ class MultimodalFuzzyDecisionEngine:
             'R5_Borderline_Margin': min(mu_m['Narrow'], mu_h['Moderate']),
             'R6_Ambiguous_Med': min(mu_c['Medium'], mu_m['Moderate'], mu_h['Moderate']),
             'R7_Inconclusive_Ent': mu_h['Uncertain'],
-            'R8_Inconclusive_LowConf': min(mu_c['Low'], mu_m['Narrow'])
+            'R8_Inconclusive_LowConf': min(mu_c['Low'], mu_m['Narrow']),
+            'R9_Borderline_MedNarrow': min(mu_c['Medium'], mu_m['Narrow'], mu_h['Certain']),
+            'R10_LowConf_NonNarrow': min(mu_c['Low'], max(mu_m['Moderate'], mu_m['Decisive'])),
         }
 
         # Consequent singletons
@@ -139,7 +159,9 @@ class MultimodalFuzzyDecisionEngine:
             'R5_Borderline_Margin': 52.0,
             'R6_Ambiguous_Med': 50.0,
             'R7_Inconclusive_Ent': 25.0,
-            'R8_Inconclusive_LowConf': 15.0
+            'R8_Inconclusive_LowConf': 15.0,
+            'R9_Borderline_MedNarrow': 62.0,
+            'R10_LowConf_NonNarrow': 35.0,
         }
 
         sum_w = sum(rule_firings.values())
@@ -153,7 +175,10 @@ class MultimodalFuzzyDecisionEngine:
         pair = frozenset([top1_cls.lower(), top2_cls.lower()])
         if margin < 0.35 and pair in self.domain_overlaps:
             domain_notes.append(self.domain_overlaps[pair])
-            fuzzy_score = max(0.0, fuzzy_score - 8.0)
+            if fuzzy_score >= 45.0:
+                fuzzy_score = max(45.0, fuzzy_score - 8.0)
+            else:
+                fuzzy_score = max(0.0, fuzzy_score - 8.0)
 
         modality_feedback = ""
         if modality == "capacitive":
@@ -165,6 +190,10 @@ class MultimodalFuzzyDecisionEngine:
                     fuzzy_score = min(fuzzy_score, 45.0)
                     modality_feedback = "Weak capacitive variance detected — sensor probe contact may be loose."
                     domain_notes.append("Dielectric sweep shows flattened frequency response.")
+                elif c_span > 20.0 or c_std > 8.0:
+                    fuzzy_score = min(fuzzy_score, 45.0)
+                    modality_feedback = "Excessive capacitive jitter detected — ore may be shifting on the plates."
+                    domain_notes.append("High dielectric variance indicates unstable sensor contact.")
                 else:
                     modality_feedback = "Dielectric permittivity profile is stable across frequency sweeps."
         elif modality == "microscopic":
@@ -245,24 +274,47 @@ class MultimodalFuzzyDecisionEngine:
         Fuses predictions from multiple modalities using fuzzy reliability scores.
         """
         if not results:
-            return {"winner": "unknown", "consensus_tier": "Inconclusive", "consensus_reliability": 0.0}
+            return {
+                "winner_modality": "unknown",
+                "winner_class": "unknown",
+                "consensus_tier": "Inconclusive",
+                "consensus_score": 0.0,
+                "status_color": "#ef4444",
+                "is_unanimous": False,
+                "agreement_ratio": "0/0",
+                "notes": "No modality results available for fusion.",
+                "ranked_modalities": [],
+                "fused_probabilities": {},
+            }
 
-        # Collect top class & reliability per modality
+        # Collect top class, reliability, and per-class probability distribution per modality
         modality_ratings = []
+        fused_probs: Dict[str, float] = {}
+        total_fuzzy_weight = 0.0
+
         for r in results:
             # Handle dict or Pydantic object
             mod = r.get("modality", "unknown") if isinstance(r, dict) else getattr(r, "modality", "unknown")
             pred_cls = (r.get("predicted_class", "unknown") if isinstance(r, dict) else getattr(r, "predicted_class", "unknown")).lower()
             conf = float(r.get("confidence", 0.0) if isinstance(r, dict) else getattr(r, "confidence", 0.0))
             f_analysis = r.get("fuzzy_analysis") if isinstance(r, dict) else getattr(r, "fuzzy_analysis", None)
-            
+            probs_list = r.get("probabilities") if isinstance(r, dict) else getattr(r, "probabilities", None)
+
             if not f_analysis:
                 f_score = conf * 100.0
                 f_tier = "Probable"
             else:
                 f_score = float(f_analysis.get("fuzzy_reliability_score", conf * 100.0))
                 f_tier = f_analysis.get("fuzzy_tier", "Probable")
-            
+
+            weight = max(f_score, 1.0)
+            if probs_list:
+                total_fuzzy_weight += weight
+                for p in probs_list:
+                    lbl = (p["label"] if isinstance(p, dict) else p.label).lower()
+                    val = float(p["probability"] if isinstance(p, dict) else p.probability)
+                    fused_probs[lbl] = fused_probs.get(lbl, 0.0) + val * weight
+
             modality_ratings.append({
                 "modality": mod,
                 "predicted_class": pred_cls,
@@ -272,11 +324,14 @@ class MultimodalFuzzyDecisionEngine:
                 "raw_result": r
             })
 
+        if total_fuzzy_weight > 0.0:
+            fused_probs = {k: round(v / total_fuzzy_weight, 4) for k, v in fused_probs.items()}
+
         # Rank modalities by fuzzy reliability score (not naive confidence!)
         modality_ratings.sort(key=lambda x: x["fuzzy_score"], reverse=True)
         winner_entry = modality_ratings[0]
         winner_modality = winner_entry["modality"]
-        winner_cls = winner_entry["predicted_class"]
+        winner_cls = max(fused_probs, key=fused_probs.get) if fused_probs else winner_entry["predicted_class"]
 
         # Check cross-modal agreement
         classes_predicted = [m["predicted_class"] for m in modality_ratings]
@@ -310,6 +365,7 @@ class MultimodalFuzzyDecisionEngine:
             "is_unanimous": is_unanimous,
             "agreement_ratio": f"{agreement_count}/{total_modalities}",
             "notes": notes,
+            "fused_probabilities": fused_probs,
             "ranked_modalities": [
                 {
                     "modality": m["modality"],

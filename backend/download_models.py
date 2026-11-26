@@ -1,6 +1,9 @@
 import os
 from huggingface_hub import hf_hub_download
 
+from export_onnx import export_model
+from inference import ENSEMBLE_MODELS, MODELS_DIR
+
 MODELS_INFO = {
     "mobilenet": {"repo": "Keerthana2105/mineral-rgb-mobilenet", "file": "mobilenet.keras"},
     "densenet201": {"repo": "Keerthana2105/mineral-rgb-densenet201", "file": "densenet201.keras"},
@@ -17,24 +20,34 @@ MODELS_INFO = {
     "convnextv2": {"repo": "Keerthana2105/mineral-rgb-convnextv2", "file": "convnextv2.keras"}
 }
 
+
 def main():
-    print("Starting download of all 13 models. This may take a while (13.1 GB)...")
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    print("Starting download of all 13 models into models_weights/ (with auto ONNX export for ensemble models)...")
     for name, info in MODELS_INFO.items():
-        if os.path.exists(info["file"]):
-            print(f"Skipping {name} - already downloaded!")
-            continue
-            
-        print(f"Downloading {name}...")
-        try:
-            downloaded_path = hf_hub_download(
-                repo_id=info["repo"], 
-                filename=info["file"], 
-                local_dir=".",  # Download straight to current directory
-                local_dir_use_symlinks=False
-            )
-            print(f"Successfully downloaded {name} to {downloaded_path}")
-        except Exception as e:
-            print(f"Failed to download {name}: {e}")
+        target_path = os.path.join(MODELS_DIR, info["file"])
+        if os.path.exists(target_path):
+            print(f"Skipping download for {name} - already exists at {target_path}")
+        else:
+            print(f"Downloading {name}...")
+            try:
+                target_path = hf_hub_download(
+                    repo_id=info["repo"],
+                    filename=info["file"],
+                    local_dir=MODELS_DIR,
+                    local_dir_use_symlinks=False,
+                )
+                print(f"Successfully downloaded {name} to {target_path}")
+            except Exception as e:
+                print(f"Failed to download {name}: {e}")
+                continue
+
+        if name in ENSEMBLE_MODELS:
+            try:
+                export_model(name, keras_path=target_path)
+            except Exception as e:
+                print(f"Warning: auto ONNX export failed for {name} (will use .keras): {e}")
+
 
 if __name__ == "__main__":
     main()

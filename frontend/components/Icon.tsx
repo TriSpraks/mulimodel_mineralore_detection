@@ -13,6 +13,7 @@ import {
   Crosshair,
   ChevronRight,
   ChevronLeft,
+  Power,
   type LucideProps,
 } from "lucide-react";
 import type { FC } from "react";
@@ -32,6 +33,7 @@ export type IconName =
   | "target"
   | "chevron"
   | "back"
+  | "power"
   | "logo";
 
 function RockIcon(props: LucideProps) {
@@ -67,6 +69,7 @@ const ICON_MAP: Record<IconName, FC<LucideProps>> = {
   target: Crosshair,
   chevron: ChevronRight,
   back: ChevronLeft,
+  power: Power,
   logo: RockIcon,
 };
 

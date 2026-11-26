@@ -9,10 +9,10 @@ interface CapacitiveFeatureVisualizerProps {
 
 const FEATURE_LABELS: Record<string, { name: string; unit: string; desc: string }> = {
   c_max: { name: "Peak Capacitance", unit: "pF", desc: "Maximum dielectric charge accumulation" },
-  f_min: { name: "Base Resonance", unit: "kHz", desc: "Tank circuit fundamental frequency" },
+  f_min: { name: "Base Resonance", unit: "MHz", desc: "Tank circuit fundamental frequency" },
   c_avg: { name: "Mean Capacitance", unit: "pF", desc: "Static relative permittivity baseline" },
   c_min: { name: "Min Capacitance", unit: "pF", desc: "Lower dielectric boundary" },
-  f_max: { name: "Peak Resonance", unit: "kHz", desc: "High-frequency dielectric limit" },
+  f_max: { name: "Peak Resonance", unit: "MHz", desc: "High-frequency dielectric limit" },
   c_span: { name: "Dynamic Span", unit: "pF", desc: "Permittivity response amplitude (max - min)" },
   c_std: { name: "Dispersion / Std", unit: "pF", desc: "Structural dielectric variance & noise" },
 };
@@ -26,10 +26,22 @@ export function CapacitiveFeatureVisualizer({
 
   if (data) {
     const cand = (data.reading || data.data || data) as Record<string, unknown>;
-    const featureList = (cand.features || cand.feature_vector) as number[] | undefined;
     const featureKeys = ["c_min", "c_max", "c_avg", "c_span", "c_std", "f_min", "f_max"];
+    const featureObj =
+      cand.features && typeof cand.features === "object" && !Array.isArray(cand.features)
+        ? (cand.features as Record<string, unknown>)
+        : null;
+    const featureList = (
+      Array.isArray(cand.features) ? cand.features : cand.feature_vector
+    ) as number[] | undefined;
 
-    if (Array.isArray(featureList) && featureList.length === 7) {
+    if (featureObj) {
+      featureKeys.forEach((k) => {
+        if (typeof featureObj[k] === "number") {
+          rawFeatures[k] = featureObj[k] as number;
+        }
+      });
+    } else if (Array.isArray(featureList) && featureList.length === 7) {
       featureKeys.forEach((k, idx) => {
         rawFeatures[k] = featureList[idx];
       });

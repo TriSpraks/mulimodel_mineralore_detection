@@ -18,7 +18,7 @@ export function SystemStatus() {
         const res = await fetch(`${backendUrl}/api/connection-status`, {
           signal: AbortSignal.timeout(4000), // must exceed the backend's 2s Pi probe
         });
-        if (res.ok) {
+        if (res.ok || res.status === 503 || res.status === 404) {
           const data = await res.json();
           setBackendConnected(data.backend === true);
           setPiConnected(data.pi === true);

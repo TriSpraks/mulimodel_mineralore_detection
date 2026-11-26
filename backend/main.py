@@ -1,5 +1,5 @@
 import os
-os.environ["TF_ENABLE_GPU_GARBAGE_COLLECTION"] = "false"
+os.environ.setdefault("JOBLIB_TEMP_FOLDER", "/tmp")
 import json
 import time
 import asyncio
@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlmodel import Session, select
 
@@ -29,7 +29,6 @@ from inference import (
     get_model_id,
     _predict_capacitive,
     CAPACITIVE_METRICS,
-    warmup_ram_disk,
 )
 
 load_dotenv()
@@ -39,12 +38,41 @@ VALID_MODALITIES = {"rgb", "microscopic", "infrared", "acoustic", "capacitive"}
 FULL_CLASSIFICATION_MODALITIES = ["rgb", "capacitive"]
 
 
+_pi_connected: bool = False
+
+
+async def _probe_pi_once(client) -> bool:
+    pi_url = os.getenv("PI_NGROK_URL")
+    if not pi_url:
+        return False
+    try:
+        resp = await client.get(f"{pi_url.rstrip('/')}/status", timeout=1.5)
+        return resp.status_code == 200 and resp.json().get("status") == "online"
+    except Exception:
+        return False
+
+
+async def _pi_status_poller():
+    global _pi_connected
+    import httpx
+    async with httpx.AsyncClient() as client:
+        while True:
+            _pi_connected = await _probe_pi_once(client)
+            await asyncio.sleep(2.5)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    # Pre-copy model weights to RAM-disk (/dev/shm) asynchronously to eliminate SSD read delays
-    asyncio.create_task(asyncio.to_thread(warmup_ram_disk))
-    yield
+    poller_task = asyncio.create_task(_pi_status_poller())
+    try:
+        yield
+    finally:
+        poller_task.cancel()
+        try:
+            await poller_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(
@@ -115,20 +143,29 @@ def health_check():
 
 @app.get("/api/connection-status")
 async def connection_status():
+    if not _pi_connected:
+        return JSONResponse(status_code=503, content={"backend": True, "pi": False})
+    return {"backend": True, "pi": True}
+
+
+@app.post("/api/pi/shutdown")
+async def shutdown_raspberry_pi():
+    global _pi_connected
     pi_url = os.getenv("PI_NGROK_URL")
-    pi_connected = False
-    if pi_url:
-        import httpx
-        try:
-            async with httpx.AsyncClient() as client:
-                # Keep the Pi probe short: the frontend aborts its status check after a few seconds,
-                # so a slow/unreachable Pi must not hold up the whole response.
-                resp = await client.get(f"{pi_url.rstrip('/')}/status", timeout=2.0)
-                if resp.status_code == 200 and resp.json().get("status") == "online":
-                    pi_connected = True
-        except Exception:
-            pass
-    return {"backend": True, "pi": pi_connected}
+    if not pi_url:
+        raise HTTPException(status_code=503, detail="PI_NGROK_URL is not configured.")
+    import httpx
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(f"{pi_url.rstrip('/')}/shutdown", timeout=5.0)
+            if resp.status_code != 200:
+                raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
+            _pi_connected = False
+            return resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Failed to reach Raspberry Pi: {exc}")
 
 
 
@@ -291,14 +328,13 @@ async def trigger_pi_for_modality(modality: str, session: Session) -> SensorRead
         # Progressive durations: give sensor more time to stabilize if initial sweep glitches
         durations = [0.8, 1.0, 1.2]
 
-        for attempt in range(max_attempts):
-            duration = durations[attempt]
-            try:
-                async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for attempt in range(max_attempts):
+                duration = durations[attempt]
+                try:
                     resp = await client.get(
                         f"{pi_url.rstrip('/')}/capacitance",
                         params={"duration": duration},
-                        timeout=30.0
                     )
                     try:
                         pi_data = resp.json()
@@ -324,12 +360,12 @@ async def trigger_pi_for_modality(modality: str, session: Session) -> SensorRead
 
                     print(f"[Capacitive] Attempt {attempt + 1}/{max_attempts} encountered glitch ({last_error_detail}), auto-retrying with duration={durations[min(attempt + 1, max_attempts - 1)]}s...")
                     await asyncio.sleep(0.4)
-            except HTTPException:
-                raise
-            except Exception as e:
-                last_error_detail = f"Could not reach Pi capacitance sensor at {pi_url}: {e}"
-                print(f"[Capacitive] Connection attempt {attempt + 1}/{max_attempts} failed: {e}")
-                await asyncio.sleep(0.4)
+                except HTTPException:
+                    raise
+                except Exception as e:
+                    last_error_detail = f"Could not reach Pi capacitance sensor at {pi_url}: {e}"
+                    print(f"[Capacitive] Connection attempt {attempt + 1}/{max_attempts} failed: {e}")
+                    await asyncio.sleep(0.4)
 
         raise HTTPException(
             status_code=502,
@@ -451,7 +487,7 @@ async def classify_single_modality_stream(
 
             # 1. Capacitive analysis
             if cap_payload:
-                yield f"data: {json.dumps({'status': 'inferring', 'model': 'Capacitive Sensor (Random Forest)', 'progress': 10, 'eta_seconds': 5.0})}\n\n"
+                yield f"data: {json.dumps({'status': 'inferring', 'model': 'Capacitive Sensor (Random Forest)', 'progress': 10, 'eta_seconds': 17.0})}\n\n"
                 try:
                     start_cap = time.perf_counter()
                     cap_pred = await asyncio.to_thread(_predict_capacitive, cap_payload)

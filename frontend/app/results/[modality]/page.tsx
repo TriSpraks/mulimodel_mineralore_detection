@@ -136,6 +136,8 @@ export default function ResultsPage() {
   const [streamState, setStreamState] = useState<{status: string, model?: string, progress?: number, image?: string, data?: Record<string, unknown>} | null>(null);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [etaFloor, setEtaFloor] = useState<number | null>(null);
+  const [mediaSlide, setMediaSlide] = useState<0 | 1>(0);
+  const touchStartX = useRef<number | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
 
   // File upload state
@@ -365,12 +367,24 @@ export default function ResultsPage() {
       ? composite.results.find((r) => r.modality === composite.winner) ?? null
       : null);
 
+  const compositeRgb = composite?.results.find((r) => r.modality === "rgb") ?? null;
+  const compositeCap = composite?.results.find((r) => r.modality === "capacitive") ?? null;
+  const displayImageBase64 = composite
+    ? compositeRgb?.rawImageBase64 || streamState?.image
+    : active?.rawImageBase64;
+  const displaySensorData = composite ? compositeCap?.rawSensorData : active?.rawSensorData;
+  const hasMediaColumn = Boolean(displayImageBase64 || displaySensorData);
+
+  useEffect(() => {
+    setMediaSlide(0);
+  }, [composite, single]);
+
   return (
     <div className="flex min-h-screen">
       <Sidebar />
       <div className="flex-1 pl-[72px]">
 
-        <main className="mx-auto max-w-6xl px-6 py-8 sm:px-8 lg:px-10">
+        <main className="mx-auto max-w-[1680px] px-5 py-6 sm:px-6 lg:px-8">
           <Link
             href="/"
             className="mb-5 inline-flex items-center gap-1.5 text-xs font-medium text-ink-500 hover:text-ink-100 transition-colors"
@@ -718,9 +732,9 @@ export default function ResultsPage() {
 
           {/* Results */}
           {!loading && active && (
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
-              {/* Left: analyzed graphs */}
-              <div className="space-y-4 lg:col-span-1">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 items-start">
+              {/* Column 1: analyzed graphs */}
+              <div className="space-y-4 lg:col-span-3">
                 <section className="card p-4">
                   <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-ink-500">
                     Class probabilities
@@ -776,8 +790,8 @@ export default function ResultsPage() {
                 )}
               </div>
 
-              {/* Right: metric values */}
-              <div className="space-y-4 lg:col-span-2">
+              {/* Column 2: metric values & diagnostics */}
+              <div className={`space-y-4 ${hasMediaColumn ? "lg:col-span-5" : "lg:col-span-9"}`}>
                 <section className="card p-5">
                   <div className="flex items-start justify-between">
                     <div>
@@ -825,31 +839,7 @@ export default function ResultsPage() {
                   consensus={composite?.fuzzyConsensus}
                 />
 
-                {active.rawImageBase64 && (
-                  <section className="card p-5">
-                    <p className="mb-3 text-[10px] font-semibold uppercase tracking-wider text-ink-500">
-                      {sourceMode === "upload" || key === "microscopic"
-                        ? "Specimen Image"
-                        : "Captured Image from Raspberry Pi"}
-                    </p>
-                    <img
-                      src={`data:image/jpeg;base64,${active.rawImageBase64}`}
-                      alt="Captured sensor data"
-                      className="rounded-md border border-line/40 max-h-64 object-contain"
-                    />
-                  </section>
-                )}
-
-                {active.rawSensorData && (
-                  <section className="card p-5">
-                    <p className="mb-3 text-[10px] font-semibold uppercase tracking-wider text-ink-500">
-                      Sensor Reading from Raspberry Pi
-                    </p>
-                    <pre className="rounded-md border border-line/40 bg-base-900/60 p-4 font-mono text-[11px] leading-relaxed text-ink-100 overflow-auto max-h-64">{prettySensorJson(active.rawSensorData)}</pre>
-                  </section>
-                )}
-
-                <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <MetricCard
                     label="Top Confidence"
                     value={(active.confidence * 100).toFixed(1)}
@@ -858,16 +848,8 @@ export default function ResultsPage() {
                   />
                   {active.modality === "capacitive" ? (
                     <>
-                      <MetricCard
-                        label="Sensor IC"
-                        value="FDC2214"
-                        suffix=" LC"
-                      />
-                      <MetricCard
-                        label="Feature Space"
-                        value="7D"
-                        suffix=" sweep"
-                      />
+                      <MetricCard label="Sensor IC" value="FDC2214" suffix=" LC" />
+                      <MetricCard label="Feature Space" value="7D" suffix=" sweep" />
                     </>
                   ) : (
                     <>
@@ -876,11 +858,7 @@ export default function ResultsPage() {
                         value={Object.keys(active.ensembleBreakdown).length.toString()}
                         suffix=" models"
                       />
-                      <MetricCard
-                        label="Resolution"
-                        value="384x384"
-                        suffix="px"
-                      />
+                      <MetricCard label="Resolution" value="384x384" suffix="px" />
                     </>
                   )}
                   <MetricCard
@@ -926,6 +904,45 @@ export default function ResultsPage() {
                   </section>
                 )}
               </div>
+
+              {/* Column 3: Image FIRST, then Capacitive Data */}
+              {hasMediaColumn && (
+                <div className="space-y-4 lg:col-span-4">
+                  {displayImageBase64 && (
+                    <section className="card p-4">
+                      <p className="mb-2.5 text-[10px] font-semibold uppercase tracking-wider text-ink-500">
+                        {sourceMode === "upload" || key === "microscopic"
+                          ? "Specimen Image"
+                          : "Captured Image from Raspberry Pi"}
+                      </p>
+                      <div className="flex items-center justify-center rounded-md border border-line/40 bg-base-950/50 p-2">
+                        <img
+                          src={`data:image/jpeg;base64,${displayImageBase64}`}
+                          alt="Captured sensor data"
+                          className="w-full max-h-64 rounded object-contain"
+                        />
+                      </div>
+                    </section>
+                  )}
+
+                  {displaySensorData && (
+                    <section className="card p-4 space-y-3">
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-ink-500">
+                        Capacitive Sensor Data from Raspberry Pi
+                      </p>
+                      {composite && (
+                        <CapacitiveFeatureVisualizer
+                          data={displaySensorData}
+                          importances={compositeCap?.ensembleBreakdown}
+                        />
+                      )}
+                      <pre className="rounded-md border border-line/40 bg-base-900/60 p-3 font-mono text-[11px] leading-relaxed text-ink-100 overflow-auto max-h-48">
+                        {prettySensorJson(displaySensorData)}
+                      </pre>
+                    </section>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </main>

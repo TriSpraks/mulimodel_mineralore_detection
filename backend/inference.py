@@ -1,12 +1,20 @@
 import os
+os.environ["JOBLIB_TEMP_FOLDER"] = "/tmp"
 import asyncio
 import zipfile
 import json
 import time
 import base64
 import gc
+import threading
+from collections import OrderedDict
 import numpy as np
 import cv2
+import onnxruntime as ort
+try:
+    ort.preload_dlls()
+except Exception:
+    pass
 from typing import Dict, Any, Optional, List
 from dotenv import load_dotenv
 from fastapi import HTTPException
@@ -17,22 +25,23 @@ load_dotenv()
 
 # Critical for Keras 2 compatibility with ConvNeXt
 os.environ["TF_USE_LEGACY_KERAS"] = "1"
-# Disable costly GPU deallocation/reallocation stalls
-os.environ["TF_ENABLE_GPU_GARBAGE_COLLECTION"] = "false"
 import tf_keras
 import tensorflow as tf
 import logging
 tf.get_logger().setLevel(logging.ERROR)
 
-# Allocate GPU memory on demand instead of grabbing most of the card up front
-# (a 6 GB RTX 3050 can't hold the ~8.5 GB ensemble anyway; models are loaded one
-# at a time and unloaded in predict_rgb_model). Must run before any GPU op.
+# Cap TensorFlow logical GPU VRAM at 4800 MB on the 6 GB RTX 3050 so it never
+# spills into slow PCIe system RAM. Must run before any GPU op or model load.
+VRAM_LIMIT_MB = 4800
 try:
     for _gpu in tf.config.list_physical_devices("GPU"):
-        tf.config.experimental.set_memory_growth(_gpu, True)
-        print(f"GPU memory growth enabled for: {_gpu.name}")
+        tf.config.set_logical_device_configuration(
+            _gpu,
+            [tf.config.LogicalDeviceConfiguration(memory_limit=VRAM_LIMIT_MB)],
+        )
+        print(f"GPU logical VRAM capped at {VRAM_LIMIT_MB} MB for: {_gpu.name}")
 except Exception as _exc:
-    print(f"Could not enable GPU memory growth: {_exc}")
+    print(f"Could not configure GPU logical VRAM limit: {_exc}")
 
 import keras_cv_attention_models
 
@@ -259,55 +268,75 @@ def patch_keras_file(filepath):
                 zout.writestr(item, content)
     return fixed_path
 
-SHM_MODELS_DIR = "/dev/shm/orevision_models"
+SSD_MODELS_DIR = "./models"
+ONNX_MODELS_DIR = os.path.join(MODELS_DIR, "onnx")
+VISION_CACHE_MAX_SIZE = 2
+_VISION_MODEL_CACHE: OrderedDict[str, Any] = OrderedDict()
+_VISION_CACHE_LOCK = threading.Lock()
+
 
 def get_optimized_model_path(filepath: str, is_microscopic: bool = False) -> str:
     """
-    Returns the RAM-disk (/dev/shm) path if available, eliminating slow SSD disk reads.
-    Falls back gracefully to the original file path if /dev/shm is unavailable.
+    Returns the SSD model path directly (patching legacy Keras configs for RGB models),
+    avoiding /dev/shm RAM-disk copies.
     """
     if not is_microscopic:
-        target_file = patch_keras_file(filepath)
-    else:
-        target_file = filepath
+        return patch_keras_file(filepath)
+    return filepath
 
-    if not os.path.exists("/dev/shm") or not os.path.isdir("/dev/shm"):
-        return target_file
-        
+
+def _clear_tf_sessions() -> None:
+    """Releases Keras/TF graph state after evicting a vision model."""
+    tf.keras.backend.clear_session()
+    tf_keras.backend.clear_session()
     try:
-        os.makedirs(SHM_MODELS_DIR, exist_ok=True)
-        fname = os.path.basename(target_file)
-        shm_target = os.path.join(SHM_MODELS_DIR, fname)
-        if os.path.exists(shm_target) and os.path.getsize(shm_target) == os.path.getsize(target_file):
-            return shm_target
-        import shutil
-        shutil.copyfile(target_file, shm_target)
-        return shm_target
+        import keras
+        keras.backend.clear_session()
     except Exception:
-        return target_file
+        pass
 
-def warmup_ram_disk():
+
+def _run_cached_vision_inference(cache_key: str, loader_fn, img_batch: np.ndarray, is_onnx: bool = False):
     """
-    Pre-copies model weights (both RGB and Microscopic) into /dev/shm (Linux RAM-disk).
-    This ensures that when predictions start, models load at DDR memory speeds (30+ GB/s).
+    Runs inference using an LRU cache (max_size=2) of heavy vision models.
+    Supports both ONNX Runtime (CUDAExecutionProvider) sessions and Keras models.
+    Evicts the least-recently-used model with explicit session/GC cleanup,
+    warms up newly loaded models with a single dummy forward pass, and runs
+    direct inference without model.predict().
     """
-    if not os.path.exists("/dev/shm") or not os.path.isdir("/dev/shm"):
-        return
-    try:
-        os.makedirs(SHM_MODELS_DIR, exist_ok=True)
-        for root, _, files in os.walk(MODELS_DIR):
-            for f in files:
-                if f.endswith(".keras"):
-                    src = os.path.join(root, f)
-                    if "microscopic" not in root and "fixed_" not in f:
-                        src = patch_keras_file(src)
-                    dest = os.path.join(SHM_MODELS_DIR, os.path.basename(src))
-                    if not os.path.exists(dest) or os.path.getsize(dest) != os.path.getsize(src):
-                        import shutil
-                        shutil.copyfile(src, dest)
-                        print(f"Pre-warmed in RAM-disk: {os.path.basename(src)}")
-    except Exception as exc:
-        print(f"RAM-disk warmup warning: {exc}")
+    with _VISION_CACHE_LOCK:
+        if cache_key in _VISION_MODEL_CACHE:
+            _VISION_MODEL_CACHE.move_to_end(cache_key)
+            entry = _VISION_MODEL_CACHE[cache_key]
+            load_s = 0.0
+        else:
+            while len(_VISION_MODEL_CACHE) >= VISION_CACHE_MAX_SIZE:
+                _, evicted_entry = _VISION_MODEL_CACHE.popitem(last=False)
+                del evicted_entry
+                _clear_tf_sessions()
+                gc.collect()
+
+            t_load0 = time.perf_counter()
+            entry = loader_fn()
+            dummy_input = np.zeros((1, IMG_SIZE, IMG_SIZE, 3), dtype=np.float32)
+            if is_onnx:
+                sess, in_name = entry
+                _ = sess.run(None, {in_name: dummy_input})
+            else:
+                _ = entry(dummy_input, training=False)
+            t_load1 = time.perf_counter()
+            load_s = t_load1 - t_load0
+            _VISION_MODEL_CACHE[cache_key] = entry
+
+        t_pred0 = time.perf_counter()
+        if is_onnx:
+            sess, in_name = entry
+            preds = np.asarray(sess.run(None, {in_name: img_batch})[0])[0]
+        else:
+            preds = np.asarray(entry(img_batch, training=False))[0]
+        t_pred1 = time.perf_counter()
+
+    return preds, load_s, t_pred1 - t_pred0
 
 ENSEMBLE_MODELS = ['maxvit', 'coatnet', 'eva02', 'swintiny', 'convnextv2', 'convnextbase', 'mobilenet']
 
@@ -322,15 +351,15 @@ MODEL_WEIGHTS = {
     'coatnet': 0.06,
 }
 
-# Used to accurately calculate frontend ETA based on model complexity (~56s total for full ensemble on GPU)
+# Worst-case cold-load ETA weights for ONNX CUDA GPU (~15s total for full RGB ensemble)
 MODEL_TIME_WEIGHTS = {
-    'maxvit': 12.0,
-    'coatnet': 8.0,
-    'eva02': 10.0,
-    'swintiny': 6.0,
-    'convnextv2': 7.0,
-    'convnextbase': 8.0,
-    'mobilenet': 5.0,
+    'maxvit': 4.5,
+    'coatnet': 1.8,
+    'eva02': 2.2,
+    'swintiny': 1.5,
+    'convnextv2': 2.2,
+    'convnextbase': 1.8,
+    'mobilenet': 1.0,
 }
 
 def available_rgb_models() -> List[str]:
@@ -340,35 +369,46 @@ def available_rgb_models() -> List[str]:
     return [m for m in ENSEMBLE_MODELS if os.path.exists(os.path.join(MODELS_DIR, f"{m}.keras"))]
 
 
+def _load_onnx_session(onnx_path: str):
+    """Loads an ONNX Runtime session on CUDA (capped at VRAM_LIMIT_MB) with CPU fallback."""
+    providers = [
+        ("CUDAExecutionProvider", {"gpu_mem_limit": VRAM_LIMIT_MB * 1024 * 1024}),
+        "CPUExecutionProvider",
+    ]
+    sess = ort.InferenceSession(onnx_path, providers=providers)
+    in_name = sess.get_inputs()[0].name
+    return (sess, in_name)
+
+
 def predict_rgb_model(model_name: str, img_batch: np.ndarray):
     """
-    Loads a single ensemble model, predicts once, then unloads it so the
-    ~2.3 GB of per-model weights are never resident all at once (6 GB VRAM /
-    limited RAM — the full ensemble is ~8.5 GB).
-
-    TF places the model on the GPU when one is visible to it, otherwise CPU.
-    Returns (preds, load_seconds, predict_seconds). Raises on failure.
+    Runs an RGB ensemble model via the 2-slot LRU VRAM cache.
+    Prefers exported ONNX Runtime GPU models (models_weights/onnx/<name>.onnx)
+    for 3-5x faster cold loads, falling back to .keras if unavailable.
     """
+    onnx_path = os.path.join(ONNX_MODELS_DIR, f"{model_name}.onnx")
+    if os.path.exists(onnx_path):
+        return _run_cached_vision_inference(
+            cache_key=f"rgb_onnx:{model_name}",
+            loader_fn=lambda: _load_onnx_session(onnx_path),
+            img_batch=img_batch,
+            is_onnx=True,
+        )
+
     model_path = os.path.join(MODELS_DIR, f"{model_name}.keras")
     target_path = get_optimized_model_path(model_path, is_microscopic=False)
 
-    t_load0 = time.perf_counter()
-    model = tf_keras.models.load_model(target_path, custom_objects={"LayerScale": LayerScale})
-    t_load1 = time.perf_counter()
-
-    t_pred0 = time.perf_counter()
-    preds = model.predict(img_batch, verbose=0)[0]
-    t_pred1 = time.perf_counter()
-
-    del model
-    tf_keras.backend.clear_session()
-    gc.collect()
-
-    return preds, t_load1 - t_load0, t_pred1 - t_pred0
+    return _run_cached_vision_inference(
+        cache_key=f"rgb:{model_name}",
+        loader_fn=lambda: tf_keras.models.load_model(target_path, custom_objects={"LayerScale": LayerScale}),
+        img_batch=img_batch,
+        is_onnx=False,
+    )
 
 
 # ── Microscopic Modality Models ──────────────────────────────────────────────
 MICROSCOPIC_MODELS_DIR = os.path.join(MODELS_DIR, "microscopic")
+MICROSCOPIC_ONNX_DIR = os.path.join(MICROSCOPIC_MODELS_DIR, "onnx")
 
 MICROSCOPIC_ENSEMBLE_MODELS = [
     'convnextsmall',
@@ -394,12 +434,13 @@ MICROSCOPIC_MODEL_WEIGHTS = {
     'xception': 0.15,
 }
 
+# Worst-case cold-load ETA weights for ONNX CUDA GPU (~10s total for microscopic ensemble)
 MICROSCOPIC_TIME_WEIGHTS = {
-    'convnextsmall': 11.0,
-    'densenet201': 9.0,
-    'efficientnetv2medium': 12.0,
-    'swintiny': 8.0,
-    'xception': 10.0,
+    'convnextsmall': 2.8,
+    'densenet201': 2.2,
+    'efficientnetv2medium': 2.2,
+    'swintiny': 1.6,
+    'xception': 1.2,
 }
 
 def available_microscopic_models() -> List[str]:
@@ -413,8 +454,19 @@ def available_microscopic_models() -> List[str]:
 
 def predict_microscopic_model(model_name: str, img_batch: np.ndarray):
     """
-    Loads a single microscopic model, predicts once, then unloads it so GPU VRAM is released.
+    Runs a microscopic ensemble model via the 2-slot LRU VRAM cache.
+    Prefers exported ONNX Runtime GPU models (models_weights/microscopic/onnx/<name>.onnx)
+    for fast cold loads, falling back to .keras if unavailable.
     """
+    onnx_path = os.path.join(MICROSCOPIC_ONNX_DIR, f"{model_name}.onnx")
+    if os.path.exists(onnx_path):
+        return _run_cached_vision_inference(
+            cache_key=f"microscopic_onnx:{model_name}",
+            loader_fn=lambda: _load_onnx_session(onnx_path),
+            img_batch=img_batch,
+            is_onnx=True,
+        )
+
     filename = MICROSCOPIC_MODEL_FILES.get(model_name, f"{model_name}.keras")
     model_path = os.path.join(MICROSCOPIC_MODELS_DIR, filename)
     if not os.path.exists(model_path):
@@ -422,28 +474,18 @@ def predict_microscopic_model(model_name: str, img_batch: np.ndarray):
 
     target_path = get_optimized_model_path(model_path, is_microscopic=True)
 
-    t_load0 = time.perf_counter()
-    if model_name == "swintiny":
-        model = tf_keras.models.load_model(target_path)
-    else:
+    def _load():
+        if model_name == "swintiny":
+            return tf_keras.models.load_model(target_path)
         import keras
-        model = keras.models.load_model(target_path)
-    t_load1 = time.perf_counter()
+        return keras.models.load_model(target_path)
 
-    t_pred0 = time.perf_counter()
-    preds = model.predict(img_batch, verbose=0)[0]
-    t_pred1 = time.perf_counter()
-
-    del model
-    try:
-        import keras
-        keras.backend.clear_session()
-    except Exception:
-        pass
-    tf_keras.backend.clear_session()
-    gc.collect()
-
-    return preds, t_load1 - t_load0, t_pred1 - t_pred0
+    return _run_cached_vision_inference(
+        cache_key=f"microscopic:{model_name}",
+        loader_fn=_load,
+        img_batch=img_batch,
+        is_onnx=False,
+    )
 
 
 # Load the capacitive model at server start (small, ~2 MB)
