@@ -5,6 +5,46 @@ export interface ClassProbability {
   probability: number;
 }
 
+export interface FuzzyMemberships {
+  confidence: Record<string, number>;
+  margin: Record<string, number>;
+  entropy: Record<string, number>;
+}
+
+export interface FuzzyAnalysis {
+  fuzzyReliabilityScore: number;
+  fuzzyTier: string;
+  fuzzyTierCode: string;
+  statusColor: string;
+  fuzzyActionRecommendation: string;
+  topClass: string;
+  topConfidence: number;
+  runnerUpClass: string;
+  runnerUpConfidence: number;
+  marginGap: number;
+  entropyBits: number;
+  fuzzyMemberships?: FuzzyMemberships;
+  domainNotes?: string[];
+  modalitySpecificFeedback?: string;
+}
+
+export interface FuzzyConsensus {
+  winnerModality: string;
+  winnerClass: string;
+  consensusTier: string;
+  consensusScore: number;
+  statusColor: string;
+  isUnanimous: boolean;
+  agreementRatio: string;
+  notes: string;
+  rankedModalities?: Array<{
+    modality: string;
+    predicted_class: string;
+    fuzzy_score: number;
+    confidence: number;
+  }>;
+}
+
 export interface ModalityResult {
   modality: ModalityKey;
   predictedClass: string;
@@ -19,11 +59,13 @@ export interface ModalityResult {
   rawImageBase64?: string;
   /** Raw Pi sensor payload (e.g. 7D features + baseline stats for capacitive). */
   rawSensorData?: Record<string, unknown>;
+  fuzzyAnalysis?: FuzzyAnalysis;
 }
 
 export interface CompositeResult {
   winner: ModalityKey;
   results: ModalityResult[];
+  fuzzyConsensus?: FuzzyConsensus;
 }
 
 /** Returns the configured base URL for the FastAPI backend. */
@@ -96,19 +138,55 @@ export async function runComposite(): Promise<CompositeResult> {
 
   const data = await res.json();
 
+  const fcRaw = data.fuzzy_consensus as Record<string, unknown> | undefined;
+  const fuzzyConsensus: FuzzyConsensus | undefined = fcRaw
+    ? {
+        winnerModality: String(fcRaw.winner_modality ?? data.winner ?? ""),
+        winnerClass: String(fcRaw.winner_class ?? ""),
+        consensusTier: String(fcRaw.consensus_tier ?? ""),
+        consensusScore: Number(fcRaw.consensus_score ?? 0),
+        statusColor: String(fcRaw.status_color ?? "#22c55e"),
+        isUnanimous: Boolean(fcRaw.is_unanimous ?? false),
+        agreementRatio: String(fcRaw.agreement_ratio ?? ""),
+        notes: String(fcRaw.notes ?? ""),
+        rankedModalities: fcRaw.ranked_modalities as any,
+      }
+    : undefined;
+
   return {
     winner: data.winner as ModalityKey,
     results: (data.results ?? []).map((r: Record<string, unknown>) =>
       normalizeBackendPayload(r.modality as ModalityKey, r)
     ),
+    fuzzyConsensus,
   };
 }
 
 /** Normalize the backend's snake_case JSON into the frontend's camelCase shape. */
-function normalizeBackendPayload(
+export function normalizeBackendPayload(
   key: ModalityKey,
   payload: Record<string, unknown>
 ): ModalityResult {
+  const fRaw = payload.fuzzy_analysis as Record<string, unknown> | undefined;
+  const fuzzyAnalysis: FuzzyAnalysis | undefined = fRaw
+    ? {
+        fuzzyReliabilityScore: Number(fRaw.fuzzy_reliability_score ?? 0),
+        fuzzyTier: String(fRaw.fuzzy_tier ?? ""),
+        fuzzyTierCode: String(fRaw.fuzzy_tier_code ?? ""),
+        statusColor: String(fRaw.status_color ?? "#22c55e"),
+        fuzzyActionRecommendation: String(fRaw.fuzzy_action_recommendation ?? ""),
+        topClass: String(fRaw.top_class ?? ""),
+        topConfidence: Number(fRaw.top_confidence ?? 0),
+        runnerUpClass: String(fRaw.runner_up_class ?? ""),
+        runnerUpConfidence: Number(fRaw.runner_up_confidence ?? 0),
+        marginGap: Number(fRaw.margin_gap ?? 0),
+        entropyBits: Number(fRaw.entropy_bits ?? 0),
+        fuzzyMemberships: fRaw.fuzzy_memberships as any,
+        domainNotes: (fRaw.domain_notes as string[]) ?? [],
+        modalitySpecificFeedback: (fRaw.modality_specific_feedback as string) ?? "",
+      }
+    : undefined;
+
   return {
     modality: key,
     predictedClass:
@@ -125,5 +203,6 @@ function normalizeBackendPayload(
     latencyMs: Number(payload.latency_ms ?? 0),
     rawImageBase64: (payload.raw_image_base64 as string) || undefined,
     rawSensorData: (payload.sensor_data as Record<string, unknown>) || undefined,
+    fuzzyAnalysis,
   };
 }

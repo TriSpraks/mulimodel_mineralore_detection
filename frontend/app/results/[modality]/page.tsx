@@ -10,7 +10,8 @@ import { ProbabilityBars } from "@/components/ProbabilityBars";
 import { EnsembleBreakdown } from "@/components/EnsembleBreakdown";
 import { CapacitiveFeatureVisualizer } from "@/components/CapacitiveFeatureVisualizer";
 import { getModality, ModalityKey } from "@/lib/modalities";
-import { runModality, runComposite, ModalityResult, CompositeResult } from "@/lib/api";
+import { runModality, runComposite, ModalityResult, CompositeResult, normalizeBackendPayload } from "@/lib/api";
+import { FuzzyDiagnosticsCard } from "@/components/FuzzyDiagnosticsCard";
 
 type ErrorKind = "no-endpoint" | "fetch-error";
 
@@ -237,38 +238,28 @@ export default function ResultsPage() {
           setTimeout(() => {
             const r = data.result;
             if (data.is_composite || r.winner) {
+              const fcRaw = r.fuzzy_consensus;
               setComposite({
                 winner: r.winner,
-                results: (r.results || []).map((item: any) => ({
-                  modality: item.modality,
-                  predictedClass: item.predicted_class || item.predictedClass,
-                  confidence: item.confidence,
-                  accuracy: item.accuracy,
-                  precision: item.precision,
-                  recall: item.recall,
-                  f1: item.f1,
-                  probabilities: item.probabilities || [],
-                  ensembleBreakdown: item.ensemble_breakdown || item.ensembleBreakdown || {},
-                  latencyMs: item.latency_ms || item.latencyMs || 0,
-                  rawImageBase64: item.raw_image_base64 || item.rawImageBase64,
-                  rawSensorData: item.sensor_data || item.rawSensorData
-                }))
+                results: (r.results || []).map((item: any) =>
+                  normalizeBackendPayload(item.modality, item)
+                ),
+                fuzzyConsensus: fcRaw
+                  ? {
+                      winnerModality: fcRaw.winner_modality || r.winner,
+                      winnerClass: fcRaw.winner_class || "",
+                      consensusTier: fcRaw.consensus_tier || "",
+                      consensusScore: Number(fcRaw.consensus_score || 0),
+                      statusColor: fcRaw.status_color || "#22c55e",
+                      isUnanimous: Boolean(fcRaw.is_unanimous),
+                      agreementRatio: fcRaw.agreement_ratio || "",
+                      notes: fcRaw.notes || "",
+                      rankedModalities: fcRaw.ranked_modalities,
+                    }
+                  : undefined,
               });
             } else {
-              setSingle({
-                modality: r.modality,
-                predictedClass: r.predicted_class || r.predictedClass,
-                confidence: r.confidence,
-                accuracy: r.accuracy,
-                precision: r.precision,
-                recall: r.recall,
-                f1: r.f1,
-                probabilities: r.probabilities || [],
-                ensembleBreakdown: r.ensemble_breakdown || r.ensembleBreakdown || {},
-                latencyMs: r.latency_ms || r.latencyMs || 0,
-                rawImageBase64: r.raw_image_base64 || r.rawImageBase64,
-                rawSensorData: (r.sensor_data as Record<string, unknown>) || undefined
-              });
+              setSingle(normalizeBackendPayload(r.modality, r));
             }
             setLoading(false);
           }, 100);
@@ -788,12 +779,27 @@ export default function ResultsPage() {
               {/* Right: metric values */}
               <div className="space-y-4 lg:col-span-2">
                 <section className="card p-5">
-                  <p className="text-[10px] font-semibold uppercase tracking-wider text-ink-500">
-                    Predicted mineral
-                  </p>
-                  <h2 className="mt-1 text-2xl font-semibold text-green-400 font-mono">
-                    {active.predictedClass}
-                  </h2>
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-ink-500">
+                        Predicted mineral
+                      </p>
+                      <h2 className="mt-1 text-2xl font-semibold text-green-400 font-mono">
+                        {active.predictedClass}
+                      </h2>
+                    </div>
+                    {active.fuzzyAnalysis && (
+                      <span className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold tracking-wide uppercase ${
+                        active.fuzzyAnalysis.fuzzyReliabilityScore >= 80
+                          ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
+                          : active.fuzzyAnalysis.fuzzyReliabilityScore >= 60
+                          ? "bg-blue-500/10 text-blue-400 border-blue-500/30"
+                          : "bg-amber-500/10 text-amber-400 border-amber-500/30"
+                      }`}>
+                        {active.fuzzyAnalysis.fuzzyTier}
+                      </span>
+                    )}
+                  </div>
                   <p className="mt-1.5 text-xs text-ink-500">
                     Confidence{" "}
                     <span className="font-mono text-ink-100">
@@ -812,6 +818,12 @@ export default function ResultsPage() {
                     )}
                   </p>
                 </section>
+
+                {/* Fuzzy Logic Decision Diagnostics Panel */}
+                <FuzzyDiagnosticsCard
+                  analysis={active.fuzzyAnalysis}
+                  consensus={composite?.fuzzyConsensus}
+                />
 
                 {active.rawImageBase64 && (
                   <section className="card p-5">
